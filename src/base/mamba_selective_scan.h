@@ -65,7 +65,8 @@ class MambaSelectiveScan : public Operator<MambaSelectiveScan> {
         ts[4].shape() != ts[3].shape() || ts[5].size(0) != channels ||
         ts[5].size(1) != states || ts[6].size(0) != channels ||
         ts[8].size(0) != channels || ts[9].size(0) < batch ||
-        ts[9].size(1) != channels || ts[9].size(2) != states)
+        !((ts[9].size(1) == states && ts[9].size(2) == channels) ||
+          (ts[9].size(1) == channels && ts[9].size(2) == states)))
       throw std::invalid_argument(
           "MambaSelectiveScan: B/C/A_log/D/bias/state shape mismatch");
     // The recurrence may use a larger state pool; only the first batch rows

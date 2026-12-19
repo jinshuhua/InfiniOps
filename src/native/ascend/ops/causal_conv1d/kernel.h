@@ -69,13 +69,17 @@ class Operator<CausalConv1d, Device::Type::kAscend> : public CausalConv1d {
       return;
     }
     const auto f32 = DataType::kFloat32;
-    const bool use_910c = ascend_910c_enabled();
+    const bool is_910c = ascend_910c_enabled();
     auto out_at = mk(out);          // [B, T, C]
     auto state_at = mk(conv_state);
     // Upstream callers (e.g. Qwen3Next) keep the state channel-major
     // [pool, C, K-1]; the Ascend Mamba path may use [pool, K-1, C].
     const bool state_channels_last = hist > 0 &&
         conv_state.shape()[1] == hist && conv_state.shape()[2] == channels;
+    // The 910C Mamba specialization uses channels-last state and relies on the
+    // fused kernel applying SiLU.  Channels-first callers (e.g. Qwen3Next)
+    // keep the base CausalConv1d contract and apply activation themselves.
+    const bool fuse_silu = is_910c && state_channels_last;
     at::Tensor state_work = state_channels_last
         ? state_at
         : state_at.transpose(1, 2);
@@ -103,7 +107,7 @@ class Operator<CausalConv1d, Device::Type::kAscend> : public CausalConv1d {
         final_conv_state->data() == conv_state.data() &&
         final_conv_state->shape() == conv_state.shape() &&
         final_conv_state->strides() == conv_state.strides() &&
-        use_910c && state_channels_last && state_work.is_contiguous();
+        fuse_silu && state_work.is_contiguous();
     if (simple) {
       auto x_c = mk(qkv).to(at::kFloat);  // may be a strided view
       const int64_t c_tile = 512;
@@ -122,7 +126,7 @@ class Operator<CausalConv1d, Device::Type::kAscend> : public CausalConv1d {
               static_cast<size_t>(x_c.strides()[0]),
               static_cast<size_t>(x_c.strides()[1])),
           "causal_conv1d_fused");
-      // SiLU is applied inside the kernel now.
+      // SiLU is applied inside the fused kernel for the Mamba 910C layout.
       return;
     }
 
@@ -142,7 +146,7 @@ class Operator<CausalConv1d, Device::Type::kAscend> : public CausalConv1d {
                 w2.reshape({1, 1, channels, kernel}))
                    .sum(3);                                                // [B,T,C]
     acc = acc + bias_at.view({1, 1, channels});
-    if (use_910c) {
+    if (fuse_silu) {
       acc = at::silu(acc);
     }
     out_at.copy_(acc);

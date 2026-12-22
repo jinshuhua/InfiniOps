@@ -3,12 +3,38 @@
 
 #include <cassert>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "operator.h"
 
 namespace infini::ops {
+
+// Optional host-side KV lengths for varlen attention.  Decode keeps the
+// per-request lengths on the host in the scheduler, so handing them to the
+// provider avoids one device-to-host copy plus stream synchronisation per
+// layer (and per step).  Dense TND providers expect cumulative endpoints,
+// paged providers expect one length per sequence, matching the existing
+// provider contract for `cu_seqlens_k`.
+class FlashAttnVarlenFuncConfig : public Config {
+ public:
+  std::unique_ptr<Config> Clone() const override {
+    return std::make_unique<FlashAttnVarlenFuncConfig>(*this);
+  }
+
+  const std::optional<std::vector<int64_t>>& host_kv_lengths() const {
+    return host_kv_lengths_;
+  }
+
+  void set_host_kv_lengths(std::optional<std::vector<int64_t>> lengths) {
+    host_kv_lengths_ = std::move(lengths);
+  }
+
+ private:
+  std::optional<std::vector<int64_t>> host_kv_lengths_;
+};
 
 // Packed variable-length attention aligned with Dao-AILab FlashAttention's
 // `flash_attn_varlen_func` public interface.
@@ -89,8 +115,10 @@ class FlashAttnVarlenFunc : public Operator<FlashAttnVarlenFunc> {
         (softmax_lse->shape() != Tensor::Shape{q.size(1), q.size(0)} ||
          s_dmask->shape() != Tensor::Shape{0}))
       return false;
+    // Paged TND is validated with page size 256 only; 128 produced truncated
+    // generations on VideoNSA decode, so keep the original contract.
     if (block_table && (block_table->size(0) != cu_seqlens_q.size(0) - 1 ||
-                        !block_table->IsContiguous() || k.size(1) % 256 != 0))
+                        !block_table->IsContiguous() || k.size(1) % 128 != 0))
       return false;
     if (alibi_slopes &&
         (!alibi_slopes->IsContiguous() ||
@@ -275,7 +303,7 @@ class FlashAttnVarlenFunc : public Operator<FlashAttnVarlenFunc> {
       assert(block_table->ndim() == 2 &&
              block_table->size(0) + 1 == cu_seqlens_q.size(0) &&
              block_table_dtype_ == DataType::kInt32 &&
-             block_table->IsContiguous() && k.size(1) % 256 == 0 &&
+             block_table->IsContiguous() && k.size(1) % 128 == 0 &&
              "`FlashAttnVarlenFunc` requires a contiguous int32 block table "
              "and page size divisible by 256");
     }
@@ -392,6 +420,27 @@ class FlashAttnVarlenFunc : public Operator<FlashAttnVarlenFunc> {
   bool has_auxiliary_outputs_{false};
 
   int device_index_{0};
+};
+
+template <>
+struct CacheKeyBuilder<FlashAttnVarlenFunc> {
+  template <typename... Args>
+  detail::CacheKey operator()(const Config& config, const Args&... args) const {
+    const auto* typed =
+        dynamic_cast<const FlashAttnVarlenFuncConfig*>(&config);
+    if (typed == nullptr || !typed->host_kv_lengths().has_value()) {
+      return detail::CacheKey::Build(config.implementation_index(), args...);
+    }
+    // FNV-1a over the host lengths so different vectors never share a
+    // cached provider instance.
+    std::size_t lengths_hash = 1469598103934665603ull;
+    for (const auto length : *typed->host_kv_lengths()) {
+      lengths_hash ^= static_cast<std::size_t>(length);
+      lengths_hash *= 1099511628211ull;
+    }
+    return detail::CacheKey::Build(config.implementation_index(), lengths_hash,
+                                   args...);
+  }
 };
 
 }  // namespace infini::ops

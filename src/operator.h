@@ -28,6 +28,10 @@
 #include "tensor.h"
 #include "tuning.h"
 
+#if defined(WITH_ASCEND)
+#include "native/ascend/error_.h"
+#endif
+
 namespace infini::ops::detail {
 
 // Generated formal overloads normalize public calls before crossing the ABI.
@@ -950,6 +954,39 @@ std::size_t ResolveImplementationIndexOnline(const Handle& handle,
 
   return chosen;
 }
+
+// Fallback for public operator keys that have no compiled provider for the
+// enabled backends. This keeps downstream model TUs compiling when they
+// reference an operator outside the selected build profile; invoking it throws.
+template <typename Key>
+struct OperatorFactory {
+  template <typename... Args>
+  static std::unique_ptr<Operator<Key>> Make(const Config&, const Tensor&,
+                                             Args&&...) {
+    throw std::runtime_error(
+        "InfiniOps: operator has no compiled implementation for this backend");
+  }
+  template <typename... Args>
+  static std::unique_ptr<Operator<Key>> Make(const Config&,
+                                             const std::vector<Tensor>&,
+                                             Args&&...) {
+    throw std::runtime_error(
+        "InfiniOps: operator has no compiled implementation for this backend");
+  }
+  template <typename... Args>
+  static bool CanMake(const Config&, const Tensor&, Args&&...) {
+    return false;
+  }
+  template <typename... Args>
+  static bool CanMake(const Config&, const std::vector<Tensor>&, Args&&...) {
+    return false;
+  }
+  template <typename... Args>
+  static void Call(const Handle&, const Config&, const Args&...) {
+    throw std::runtime_error(
+        "InfiniOps: operator has no compiled implementation for this backend");
+  }
+};
 
 }  // namespace detail
 

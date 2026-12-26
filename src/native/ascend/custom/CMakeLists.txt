@@ -67,6 +67,12 @@ ascendc_library(no_workspace_kernel STATIC
     reshape_and_cache_flash/op_kernel/reshape_and_cache_flash.cpp
     paged_attention/op_kernel/paged_attention.cpp
     paged_attention/op_kernel/paged_attention_fai.cpp
+    nsa_compress/op_kernel/nsa_compress_paged_cache.cpp
+    nsa_paged_attention/op_kernel/nsa_paged_attention.cpp
+    mamba_selective_scan/op_kernel/mamba_selective_scan.cpp
+    mamba_scan_decode/op_kernel/mamba_scan_decode.cpp
+    mamba_scan_prefill/op_kernel/mamba_scan_prefill.cpp
+    causal_conv1d_fused/op_kernel/causal_conv1d_fused.cpp
 )
 
 # `CANN 8.5.1` installs host objects under `objects-<CONFIG>/`, while

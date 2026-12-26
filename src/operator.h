@@ -10,6 +10,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -28,7 +29,43 @@
 #include "tensor.h"
 #include "tuning.h"
 
+#if defined(WITH_ASCEND)
+#include "native/ascend/error_.h"
+#endif
+
 namespace infini::ops::detail {
+
+using CacheClearCallback = void (*)();
+
+inline std::mutex &CacheClearMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+inline std::vector<CacheClearCallback> &CacheClearCallbacks() {
+  static std::vector<CacheClearCallback> callbacks;
+  return callbacks;
+}
+
+inline void RegisterCacheClearCallback(CacheClearCallback callback) {
+  std::lock_guard<std::mutex> lock(CacheClearMutex());
+  auto &callbacks = CacheClearCallbacks();
+  if (std::find(callbacks.begin(), callbacks.end(), callback) ==
+      callbacks.end()) {
+    callbacks.push_back(callback);
+  }
+}
+
+inline void ClearAllCachedOperators() {
+  std::vector<CacheClearCallback> callbacks;
+  {
+    std::lock_guard<std::mutex> lock(CacheClearMutex());
+    callbacks = CacheClearCallbacks();
+  }
+  for (const auto callback : callbacks) {
+    callback();
+  }
+}
 
 // Generated formal overloads normalize public calls before crossing the ABI.
 template <typename Key>
@@ -470,6 +507,12 @@ class Operator : public OperatorBase {
                    const Args&... args) {
     [[maybe_unused]] HostRangeScope host_range_operator_call{
         HostRangeLayer::kOperatorCall};
+
+    static const bool cache_clear_registered = [] {
+      detail::RegisterCacheClearCallback(&Operator::clear_cache);
+      return true;
+    }();
+    (void)cache_clear_registered;
 
     static thread_local std::unordered_map<detail::CacheKey,
                                            std::unique_ptr<Operator>>
@@ -951,7 +994,47 @@ std::size_t ResolveImplementationIndexOnline(const Handle& handle,
   return chosen;
 }
 
+// Fallback for public operator keys that have no compiled provider for the
+// enabled backends. This keeps downstream model TUs compiling when they
+// reference an operator outside the selected build profile; invoking it throws.
+template <typename Key>
+struct OperatorFactory {
+  template <typename... Args>
+  static std::unique_ptr<Operator<Key>> Make(const Config&, const Tensor&,
+                                             Args&&...) {
+    throw std::runtime_error(
+        "InfiniOps: operator has no compiled implementation for this backend");
+  }
+  template <typename... Args>
+  static std::unique_ptr<Operator<Key>> Make(const Config&,
+                                             const std::vector<Tensor>&,
+                                             Args&&...) {
+    throw std::runtime_error(
+        "InfiniOps: operator has no compiled implementation for this backend");
+  }
+  template <typename... Args>
+  static bool CanMake(const Config&, const Tensor&, Args&&...) {
+    return false;
+  }
+  template <typename... Args>
+  static bool CanMake(const Config&, const std::vector<Tensor>&, Args&&...) {
+    return false;
+  }
+  template <typename... Args>
+  static void Call(const Handle&, const Config&, const Args&...) {
+    throw std::runtime_error(
+        "InfiniOps: operator has no compiled implementation for this backend");
+  }
+};
+
 }  // namespace detail
+
+// Invalidate all lazily cached operator instances. Destruction is deferred
+// until each operator's next Call() on its owning thread, so callers must
+// synchronize device work before invoking this to make deferred frees safe.
+inline void ClearAllOperatorCaches() {
+  detail::ClearAllCachedOperators();
+}
 
 }  // namespace infini::ops
 

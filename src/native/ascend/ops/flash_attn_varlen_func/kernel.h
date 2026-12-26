@@ -7,8 +7,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "acl/acl.h"
@@ -56,6 +59,21 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
                              s_dmask);
     ValidateTensors(q, k, v, block_table, out);
 
+    if (block_table.has_value()) {
+      paged_k_cache_ = ascend::AclTensorCache(
+          {static_cast<int64_t>(k.size(0)), static_cast<int64_t>(k.size(1)),
+           static_cast<int64_t>(k.size(2) * k.size(3))},
+          ascend::ToAclDtype(k.dtype()), nullptr);
+      paged_v_cache_ = ascend::AclTensorCache(
+          {static_cast<int64_t>(v.size(0)), static_cast<int64_t>(v.size(1)),
+           static_cast<int64_t>(v.size(2) * v.size(3))},
+          ascend::ToAclDtype(v.dtype()), nullptr);
+      block_table_cache_ = ascend::AclTensorCache(
+          {static_cast<int64_t>(block_table->size(0)),
+           static_cast<int64_t>(block_table->size(1))},
+          ACL_INT32, nullptr);
+    }
+
     cu_i32_host_.resize(sequence_count_ + 1);
     q_lengths_i64_.resize(sequence_count_);
     k_lengths_i64_.resize(sequence_count_);
@@ -102,9 +120,11 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
     }
 
     use_prompt_fallback_310p_ = ascend::IsAscend310P() && !use_prompt_310p_;
-    if (!use_prompt_fallback_310p_ &&
-        (causal || window_size != std::vector<int64_t>({-1, -1}))) {
+    if (use_prompt_310p_) {
       InitializeAttentionMask();
+    } else if (!use_prompt_fallback_310p_ &&
+               (causal || window_size != std::vector<int64_t>({-1, -1}))) {
+      shared_attention_mask_ = true;
     }
   }
 
@@ -160,12 +180,51 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
     const bool paged = block_table.has_value();
 
     auto stream = static_cast<aclrtStream>(stream_);
+    // Host-side lengths remove the per-call D2H copy and stream sync.  Decode
+    // packs one query token per sequence, so the cumulative query endpoints
+    // are known from the shapes alone; KV lengths come from the optional
+    // typed config when the caller already owns them.
+    const auto* varlen_config = dynamic_cast<const FlashAttnVarlenFuncConfig*>(
+        config_ptr_.get());
+    std::optional<std::vector<int64_t>> host_kv_lengths;
+    if (varlen_config != nullptr && varlen_config->host_kv_lengths()) {
+      host_kv_lengths = *varlen_config->host_kv_lengths();
+      if (host_kv_lengths->size() != sequence_count_) {
+        throw std::invalid_argument(
+            "FlashAttnVarlenFunc host KV length count does not match batch");
+      }
+    }
+    std::optional<std::vector<int64_t>> host_q_lengths;
+    if (varlen_config != nullptr && varlen_config->host_q_lengths()) {
+      host_q_lengths = *varlen_config->host_q_lengths();
+      if (host_q_lengths->size() != sequence_count_) {
+        throw std::invalid_argument(
+            "FlashAttnVarlenFunc host Q length count does not match batch");
+      }
+    }
+    // Restrict the inference to single-token decode: every sequence then
+    // carries exactly one query token, so the cumulative endpoints are
+    // [1..B] regardless of the packed tensor contents.
+    if (!host_q_lengths.has_value() && max_seqlen_q == 1 &&
+        q.size(0) == static_cast<int64_t>(sequence_count_)) {
+      host_q_lengths.emplace(sequence_count_);
+      for (size_t index = 0; index < sequence_count_; ++index) {
+        (*host_q_lengths)[index] = static_cast<int64_t>(index + 1);
+      }
+    }
+    if (TryRunSteadyPagedDecode(q, k, v, cu_seqlens_q, cu_seqlens_k,
+                                block_table, max_seqlen_q, softmax_scale,
+                                causal, window_size, host_kv_lengths,
+                                host_q_lengths, out, stream)) {
+      return;
+    }
     auto actual_seq_lengths =
         MakeSequenceLengths(cu_seqlens_q, q_lengths_i64_, stream,
-                            /*cumulative=*/true);
+                            /*cumulative=*/true, host_q_lengths);
     auto actual_seq_lengths_kv =
         MakeSequenceLengths(cu_seqlens_k, k_lengths_i64_, stream,
-                            /*cumulative=*/!block_table.has_value());
+                            /*cumulative=*/!block_table.has_value(),
+                            host_kv_lengths);
     if (use_prompt_fallback_310p_) {
       RunVariablePrompt310P(q, k, v, block_table, softmax_scale, causal,
                             window_size, out, stream);
@@ -186,9 +245,7 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
     auto t_k = paged ? BuildPagedCacheAclTensor(k) : ascend::BuildAclTensor(k);
     auto t_v = paged ? BuildPagedCacheAclTensor(v) : ascend::BuildAclTensor(v);
     auto t_out = out_cache_.get(out.data());
-    auto t_attention_mask =
-        attention_mask_data_ ? attention_mask_cache_.get(attention_mask_data_)
-                             : nullptr;
+    auto t_attention_mask = AttentionMaskTensor();
     aclTensor* t_block_table = nullptr;
     if (block_table.has_value()) {
       t_block_table = ascend::BuildAclTensor(*block_table);
@@ -448,6 +505,52 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
     }
   }
 
+  struct SharedAttentionMask {
+    void* data{nullptr};
+    ascend::AclTensorCache cache;
+    SharedAttentionMask() {
+      constexpr int64_t kMaskSize = 2048;
+      std::vector<int8_t> mask(static_cast<size_t>(kMaskSize * kMaskSize));
+      for (int64_t row = 0; row < kMaskSize; ++row) {
+        for (int64_t column = row + 1; column < kMaskSize; ++column) {
+          mask[static_cast<size_t>(row * kMaskSize + column)] = 1;
+        }
+      }
+      const auto bytes = mask.size() * sizeof(mask[0]);
+      auto ret =
+          aclrtMalloc(&data, bytes, ACL_MEM_MALLOC_NORMAL_ONLY);
+      assert(ret == ACL_SUCCESS &&
+             "Ascend shared attention mask allocation failed");
+      ret = aclrtMemcpy(data, bytes, mask.data(), bytes,
+                        ACL_MEMCPY_HOST_TO_DEVICE);
+      assert(ret == ACL_SUCCESS &&
+             "Ascend shared attention mask upload failed");
+      cache = ascend::AclTensorCache({kMaskSize, kMaskSize}, ACL_INT8, data);
+    }
+    ~SharedAttentionMask() {
+      if (data && ascend::IsAclRuntimeAlive()) {
+        cache.destroy();
+        aclrtFree(data);
+      }
+    }
+  };
+
+  static SharedAttentionMask& GetSharedAttentionMask() {
+    static SharedAttentionMask mask;
+    return mask;
+  }
+
+  aclTensor* AttentionMaskTensor() const {
+    if (attention_mask_data_) {
+      return attention_mask_cache_.get(attention_mask_data_);
+    }
+    if (shared_attention_mask_) {
+      auto& shared = GetSharedAttentionMask();
+      return shared.cache.get(shared.data);
+    }
+    return nullptr;
+  }
+
   static void ValidateSupportedOptions(
       const std::optional<Tensor>& alibi_slopes, bool return_attn_probs,
       const std::optional<Tensor>& softmax_lse,
@@ -557,11 +660,137 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
         "unpad prompt output");
   }
 
+  // Paged single-token decode repeats the same ACLNN plan across all layers
+  // of a step; only q/k/v/out/block-table data pointers move.  Keep the
+  // executor, tensor lists, length arrays and descriptors for the operator
+  // instance (which is already keyed by the host KV lengths) so each decode
+  // step pays the ACLNN planning cost once instead of 28 times.
+  bool TryRunSteadyPagedDecode(
+      const Tensor q, const Tensor k, const Tensor v,
+      const Tensor cu_seqlens_q, const Tensor cu_seqlens_k,
+      const std::optional<Tensor>& block_table, const int64_t max_seqlen_q,
+      const std::optional<double>& softmax_scale, const bool causal,
+      const std::vector<int64_t>& window_size,
+      const std::optional<std::vector<int64_t>>& host_kv_lengths,
+      const std::optional<std::vector<int64_t>>& host_q_lengths, Tensor out,
+      aclrtStream stream) const {
+    if (!block_table.has_value() || max_seqlen_q != 1 ||
+        !host_kv_lengths.has_value() || !host_q_lengths.has_value() ||
+        q.ndim() != 3 || k.ndim() != 4 || v.ndim() != 4 ||
+        q.size(0) != static_cast<int64_t>(sequence_count_) ||
+        use_prompt_310p_ || use_prompt_fallback_310p_) {
+      return false;
+    }
+
+    auto t_q = q_cache_.get(const_cast<void*>(q.data()));
+    auto t_out = out_cache_.get(out.data());
+    auto t_k = paged_k_cache_.get(const_cast<void*>(k.data()));
+    auto t_v = paged_v_cache_.get(const_cast<void*>(v.data()));
+    auto t_block_table =
+        block_table_cache_.get(const_cast<void*>(block_table->data()));
+    auto t_attention_mask = AttentionMaskTensor();
+
+    if (steady_decode_ready_ &&
+        steady_kv_lengths_ != *host_kv_lengths) {
+      return false;
+    }
+
+    if (!steady_decode_ready_) {
+      steady_seq_q_ = MakeSequenceLengths(
+          cu_seqlens_q, q_lengths_i64_, stream, /*cumulative=*/true,
+          host_q_lengths);
+      steady_seq_kv_ = MakeSequenceLengths(
+          cu_seqlens_k, k_lengths_i64_, stream, /*cumulative=*/false,
+          host_kv_lengths);
+      const aclTensor* keys[] = {t_k};
+      const aclTensor* values[] = {t_v};
+      steady_key_list_ = aclCreateTensorList(keys, 1);
+      steady_value_list_ = aclCreateTensorList(values, 1);
+
+      const auto max_token_count =
+          static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+      auto pre_tokens = max_token_count;
+      auto next_tokens = max_token_count;
+      auto sparse_mode = int64_t{0};
+      if (causal || window_size != std::vector<int64_t>({-1, -1})) {
+        sparse_mode = window_size == std::vector<int64_t>({-1, -1}) ? 3 : 4;
+        if (window_size[0] >= 0) pre_tokens = window_size[0];
+        if (window_size[1] >= 0) next_tokens = window_size[1];
+      }
+      const auto scale = softmax_scale.value_or(1.0 / std::sqrt(q.size(2)));
+      const auto num_key_value_heads = k.size(2);
+      const auto block_size = k.size(1);
+      aclOpExecutor* executor = nullptr;
+      const auto ret = aclnnFusedInferAttentionScoreV4GetWorkspaceSize(
+          t_q, steady_key_list_, steady_value_list_,
+          /*pseShift=*/nullptr, t_attention_mask, steady_seq_q_,
+          steady_seq_kv_,
+          /*deqScale1=*/nullptr,
+          /*quantScale1=*/nullptr,
+          /*deqScale2=*/nullptr,
+          /*quantScale2=*/nullptr,
+          /*quantOffset2=*/nullptr,
+          /*antiquantScale=*/nullptr,
+          /*antiquantOffset=*/nullptr,
+          /*blockTable=*/t_block_table,
+          /*queryPaddingSize=*/nullptr,
+          /*kvPaddingSize=*/nullptr,
+          /*keyAntiquantScale=*/nullptr,
+          /*keyAntiquantOffset=*/nullptr,
+          /*valueAntiquantScale=*/nullptr,
+          /*valueAntiquantOffset=*/nullptr,
+          /*keySharedPrefix=*/nullptr,
+          /*valueSharedPrefix=*/nullptr,
+          /*actualSharedPrefixLen=*/nullptr,
+          /*queryRope=*/nullptr,
+          /*keyRope=*/nullptr,
+          /*keyRopeAntiquantScale=*/nullptr,
+          /*dequantScaleQuery=*/nullptr,
+          /*learnableSink=*/nullptr, q.size(1), scale, pre_tokens,
+          next_tokens, input_layout_.data(), num_key_value_heads, sparse_mode,
+          /*innerPrecise=*/1, /*blockSize=*/block_size,
+          /*antiquantMode=*/0, /*softmaxLseFlag=*/false,
+          /*keyAntiquantMode=*/0, /*valueAntiquantMode=*/0,
+          /*queryQuantMode=*/0, t_out,
+          /*softmaxLse=*/nullptr, &steady_workspace_size_, &executor);
+      if (ret != ACL_SUCCESS || executor == nullptr ||
+          steady_seq_q_ == nullptr || steady_seq_kv_ == nullptr ||
+          steady_key_list_ == nullptr || steady_value_list_ == nullptr) {
+        return false;
+      }
+      if (aclSetAclOpExecutorRepeatable(executor) != ACL_SUCCESS) {
+        return false;
+      }
+      steady_executor_ = executor;
+      steady_kv_lengths_ = *host_kv_lengths;
+      steady_decode_ready_ = true;
+    } else {
+      aclSetOutputTensorAddr(steady_executor_, 0, t_out, out.data());
+    }
+
+    auto& arena = ascend::GetWorkspacePool().Ensure(
+        stream, steady_workspace_size_, "flash_attn_varlen_func_workspace");
+    const auto ret = aclnnFusedInferAttentionScoreV4(
+        arena.buf, steady_workspace_size_, steady_executor_, stream);
+    assert(ret == ACL_SUCCESS &&
+           "Ascend `FlashAttnVarlenFunc` execution failed");
+    return true;
+  }
+
   // Dense TND K/V uses cumulative endpoints, while paged K/V uses per-batch
   // lengths. Query is always dense TND and therefore cumulative.
-  aclIntArray* MakeSequenceLengths(const Tensor cu_seqlens,
-                                   std::vector<int64_t>& lengths,
-                                   aclrtStream stream, bool cumulative) const {
+  aclIntArray* MakeSequenceLengths(
+      const Tensor cu_seqlens, std::vector<int64_t>& lengths,
+      aclrtStream stream, bool cumulative,
+      const std::optional<std::vector<int64_t>>& host_lengths) const {
+    if (host_lengths.has_value()) {
+      if (host_lengths->size() != lengths.size()) {
+        throw std::invalid_argument(
+            "FlashAttnVarlenFunc host length count does not match batch");
+      }
+      lengths = *host_lengths;
+      return aclCreateIntArray(lengths.data(), lengths.size());
+    }
     if (host_lengths_ready_) {
       return aclCreateIntArray(lengths.data(), lengths.size());
     }
@@ -591,6 +820,18 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
   mutable std::vector<int32_t> cu_i32_host_;
   mutable std::vector<int64_t> q_lengths_i64_;
   mutable std::vector<int64_t> k_lengths_i64_;
+  mutable ascend::AclTensorCache paged_k_cache_;
+  mutable ascend::AclTensorCache paged_v_cache_;
+  mutable ascend::AclTensorCache block_table_cache_;
+  mutable aclTensorList* steady_key_list_{nullptr};
+  mutable aclTensorList* steady_value_list_{nullptr};
+  mutable aclIntArray* steady_seq_q_{nullptr};
+  mutable aclIntArray* steady_seq_kv_{nullptr};
+  mutable aclOpExecutor* steady_executor_{nullptr};
+  mutable uint64_t steady_workspace_size_{0};
+  mutable std::vector<int64_t> steady_kv_lengths_;
+  mutable bool steady_decode_ready_{false};
+  bool shared_attention_mask_{false};
   bool host_lengths_ready_{false};
   void* attention_mask_data_{nullptr};
   bool use_prompt_310p_{false};

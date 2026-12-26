@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -78,15 +79,41 @@ class WorkspacePool {
       if (new_capacity > 0) {
         auto ret =
             aclrtMalloc(&new_buf, new_capacity, ACL_MEM_MALLOC_NORMAL_ONLY);
-        assert(ret == ACL_SUCCESS && "`WorkspacePool`: `aclrtMalloc` failed");
+        if (ret != ACL_SUCCESS) {
+          throw std::runtime_error(
+              "`WorkspacePool`: `aclrtMalloc` failed");
+        }
       }
 
       // CANN RI graphs capture the raw workspace address. A graph may outlive
       // a later arena growth, so freeing the old allocation here would leave
       // the captured graph with a dangling pointer. Keep old generations alive
-      // until the process-level pool is destroyed.
+      // until the process-level pool is destroyed. Outside graph capture the
+      // old arena is synchronously released: retaining every growth here makes
+      // long-running serving grow HBM without bound as prefill shapes vary.
       if (arena->buf != nullptr) {
-        retained_arenas_.push_back(*arena);
+        if (capturing_) {
+          retained_arenas_.push_back(*arena);
+        } else {
+          auto sync_ret = aclrtSynchronizeStream(stream);
+          if (sync_ret != ACL_SUCCESS) {
+            if (new_buf != nullptr) {
+              aclrtFree(new_buf);
+            }
+            throw std::runtime_error(
+                "`WorkspacePool`: `aclrtSynchronizeStream` failed while "
+                "releasing old workspace");
+          }
+          auto free_ret = aclrtFree(arena->buf);
+          if (free_ret != ACL_SUCCESS) {
+            if (new_buf != nullptr) {
+              aclrtFree(new_buf);
+            }
+            throw std::runtime_error(
+                "`WorkspacePool`: `aclrtFree` failed while releasing old "
+                "workspace");
+          }
+        }
       }
 
       arena->buf = new_buf;

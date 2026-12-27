@@ -51,7 +51,6 @@ __attribute__((constructor(101))) void infini_ops_acl_bootstrap() {
 #include "base/fused_qk_norm.h"
 #include "base/fused_qk_rms_norm.h"
 #include "base/i8_gemm.h"
-#include "base/matmul_weight_nz.h"
 #include "base/moe_align_block_size.h"
 #include "base/moe_fused_dense.h"
 #include "base/moe_fused_gate.h"
@@ -63,7 +62,6 @@ __attribute__((constructor(101))) void infini_ops_acl_bootstrap() {
 #include "base/recurrent_gated_delta_rule.h"
 #include "base/topk_sigmoid.h"
 #include "base/topk_softmax.h"
-#include "base/trans_matmul_weight_nz.h"
 #include "base/w4_marlin_gemm.h"
 #include "base/w4_marlin_parameters.h"
 #include "base/w4_marlin_repack.h"
@@ -83,8 +81,6 @@ template class Operator<::infini::ops::FusedQkRmsNorm>;
 template class Operator<::infini::ops::FusedQkRmsNorm, Device::Type::kAscend, 0>;
 template class Operator<::infini::ops::I8Gemm>;
 template class Operator<::infini::ops::I8Gemm, Device::Type::kAscend, 0>;
-template class Operator<::infini::ops::MatmulWeightNz>;
-template class Operator<::infini::ops::MatmulWeightNz, Device::Type::kAscend, 0>;
 template class Operator<::infini::ops::MoeAlignBlockSize>;
 template class Operator<::infini::ops::MoeAlignBlockSize, Device::Type::kAscend, 0>;
 template class Operator<::infini::ops::MoeFusedDense>;
@@ -107,8 +103,6 @@ template class Operator<::infini::ops::TopkSigmoid>;
 template class Operator<::infini::ops::TopkSigmoid, Device::Type::kAscend, 0>;
 template class Operator<::infini::ops::TopkSoftmax>;
 template class Operator<::infini::ops::TopkSoftmax, Device::Type::kAscend, 0>;
-template class Operator<::infini::ops::TransMatmulWeightNz>;
-template class Operator<::infini::ops::TransMatmulWeightNz, Device::Type::kAscend, 0>;
 template class Operator<::infini::ops::W4MarlinGemm>;
 template class Operator<::infini::ops::W4MarlinGemm, Device::Type::kAscend, 0>;
 template class Operator<::infini::ops::W4MarlinParameters>;

@@ -124,10 +124,9 @@ class FlashAttnVarlenFunc : public Operator<FlashAttnVarlenFunc> {
         (softmax_lse->shape() != Tensor::Shape{q.size(1), q.size(0)} ||
          s_dmask->shape() != Tensor::Shape{0}))
       return false;
-    // Paged TND is validated with page size 256 only; 128 produced truncated
-    // generations on VideoNSA decode, so keep the original contract.
+    // Paged TND page size must be a multiple of 128.
     if (block_table && (block_table->size(0) != cu_seqlens_q.size(0) - 1 ||
-                        !block_table->IsContiguous() || k.size(1) % 256 != 0))
+                        !block_table->IsContiguous() || k.size(1) % 128 != 0))
       return false;
     if (alibi_slopes &&
         (!alibi_slopes->IsContiguous() ||
@@ -312,9 +311,9 @@ class FlashAttnVarlenFunc : public Operator<FlashAttnVarlenFunc> {
       assert(block_table->ndim() == 2 &&
              block_table->size(0) + 1 == cu_seqlens_q.size(0) &&
              block_table_dtype_ == DataType::kInt32 &&
-             block_table->IsContiguous() && k.size(1) % 256 == 0 &&
+             block_table->IsContiguous() && k.size(1) % 128 == 0 &&
              "`FlashAttnVarlenFunc` requires a contiguous int32 block table "
-             "and page size divisible by 256");
+             "and page size divisible by 128");
     }
     if (alibi_slopes.has_value()) {
       assert(

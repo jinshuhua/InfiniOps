@@ -62,9 +62,13 @@ class CausalConv1d : public Operator<CausalConv1d> {
     assert(q.ndim() == 3 && w.ndim() == 3 && state.ndim() == 3 &&
            out.shape() == q.shape() && "causal conv rank/shape mismatch");
     const size_t channels = q.shape()[2];
+    const size_t history = w.shape()[2] > 0 ? w.shape()[2] - 1 : 0;
+    const bool state_channels_first =
+        state.shape()[1] == channels && state.shape()[2] == history;
+    const bool state_channels_last =
+        state.shape()[1] == history && state.shape()[2] == channels;
     assert(w.shape()[0] == channels && w.shape()[1] == 1 && w.shape()[2] > 0 &&
-           state.shape()[1] == channels &&
-           state.shape()[2] == w.shape()[2] - 1 &&
+           (state_channels_first || state_channels_last) &&
            "causal conv weight/state shape mismatch");
     assert(v[6].has_value() != v[8].has_value() &&
            "causal conv requires exactly one final state destination mode");
@@ -76,8 +80,11 @@ class CausalConv1d : public Operator<CausalConv1d> {
     }
     assert((v[5] || state.shape()[0] >= requests) &&
            "causal conv state batch mismatch");
-    assert((!v[8] || v[8]->shape() ==
-                         Tensor::Shape{requests, channels, state.shape()[2]}) &&
+    assert((!v[8] ||
+            v[8]->shape() ==
+                (state_channels_last
+                     ? Tensor::Shape{requests, state.shape()[1], channels}
+                     : Tensor::Shape{requests, channels, state.shape()[2]})) &&
            "causal conv final state shape mismatch");
     assert((!v[3] || v[3]->shape() == Tensor::Shape{channels}) &&
            "causal conv bias shape mismatch");

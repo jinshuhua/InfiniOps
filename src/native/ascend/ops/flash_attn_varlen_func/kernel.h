@@ -7,13 +7,17 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "acl/acl.h"
 #include "aclnn/aclnn_base.h"
 #include "aclnnop/aclnn_fused_infer_attention_score_v4.h"
+#include "aclnnop/aclnn_incre_flash_attention_v4.h"
 #include "aclnnop/aclnn_prompt_flash_attention_v3.h"
 #include "base/flash_attn_varlen_func.h"
 #include "native/ascend/common.h"
@@ -160,12 +164,38 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
     const bool paged = block_table.has_value();
 
     auto stream = static_cast<aclrtStream>(stream_);
+    // Host-side lengths remove the per-call D2H copy and stream sync.  Decode
+    // packs one query token per sequence, so the cumulative query endpoints
+    // are known from the shapes alone; KV lengths come from the optional
+    // typed config when the caller already owns them.
+    const auto* varlen_config = dynamic_cast<const FlashAttnVarlenFuncConfig*>(
+        config_ptr_.get());
+    std::optional<std::vector<int64_t>> host_kv_lengths;
+    if (varlen_config != nullptr && varlen_config->host_kv_lengths()) {
+      host_kv_lengths = *varlen_config->host_kv_lengths();
+      if (host_kv_lengths->size() != sequence_count_) {
+        throw std::invalid_argument(
+            "FlashAttnVarlenFunc host KV length count does not match batch");
+      }
+    }
+    std::optional<std::vector<int64_t>> host_q_lengths;
+    // Restrict the inference to single-token decode: every sequence then
+    // carries exactly one query token, so the cumulative endpoints are
+    // [1..B] regardless of the packed tensor contents.
+    if (max_seqlen_q == 1 &&
+        q.size(0) == static_cast<int64_t>(sequence_count_)) {
+      host_q_lengths.emplace(sequence_count_);
+      for (size_t index = 0; index < sequence_count_; ++index) {
+        (*host_q_lengths)[index] = static_cast<int64_t>(index + 1);
+      }
+    }
     auto actual_seq_lengths =
         MakeSequenceLengths(cu_seqlens_q, q_lengths_i64_, stream,
-                            /*cumulative=*/true);
+                            /*cumulative=*/true, host_q_lengths);
     auto actual_seq_lengths_kv =
         MakeSequenceLengths(cu_seqlens_k, k_lengths_i64_, stream,
-                            /*cumulative=*/!block_table.has_value());
+                            /*cumulative=*/!block_table.has_value(),
+                            host_kv_lengths);
     if (use_prompt_fallback_310p_) {
       RunVariablePrompt310P(q, k, v, block_table, softmax_scale, causal,
                             window_size, out, stream);
@@ -181,6 +211,25 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
       aclDestroyIntArray(actual_seq_lengths);
       aclDestroyIntArray(actual_seq_lengths_kv);
       return;
+    }
+    const bool incre_decode_enabled = [] {
+      static const bool enabled = [] {
+        const char* value = std::getenv("VIDEONSA_FIA_INCRE");
+        return value != nullptr && value[0] == '1';
+      }();
+      return enabled;
+    }();
+    if (incre_decode_enabled && paged && max_seqlen_q == 1 &&
+        host_kv_lengths.has_value() && q.ndim() == 3 && k.ndim() == 4 &&
+        v.ndim() == 4 && q.size(0) == static_cast<int64_t>(sequence_count_) &&
+        window_size == std::vector<int64_t>({-1, -1})) {
+      const auto scale = softmax_scale.value_or(1.0 / std::sqrt(q.size(2)));
+      if (RunIncreDecode(q, k, v, *block_table, actual_seq_lengths_kv, scale,
+                         out, stream)) {
+        aclDestroyIntArray(actual_seq_lengths);
+        aclDestroyIntArray(actual_seq_lengths_kv);
+        return;
+      }
     }
     auto t_q = q_cache_.get(const_cast<void*>(q.data()));
     auto t_k = paged ? BuildPagedCacheAclTensor(k) : ascend::BuildAclTensor(k);
@@ -557,11 +606,103 @@ class Operator<FlashAttnVarlenFunc, Device::Type::kAscend>
         "unpad prompt output");
   }
 
+  static Tensor IncreQueryView(const Tensor& tensor) {
+    Tensor::Shape shape{tensor.size(0), tensor.size(1), 1, tensor.size(2)};
+    Tensor::Strides strides{tensor.stride(0), tensor.stride(1),
+                            tensor.stride(2), tensor.stride(2)};
+    return Tensor{const_cast<void*>(tensor.data()), shape, tensor.dtype(),
+                  tensor.device(), strides};
+  }
+
+  static Tensor IncreCacheView(const Tensor& tensor) {
+    Tensor::Shape shape{tensor.size(0), tensor.size(2), tensor.size(1),
+                        tensor.size(3)};
+    Tensor::Strides strides{tensor.stride(0), tensor.stride(2),
+                            tensor.stride(1), tensor.stride(3)};
+    return Tensor{const_cast<void*>(tensor.data()), shape, tensor.dtype(),
+                  tensor.device(), strides};
+  }
+
+  // Decode with a BNSD paged cache uses the incremental attention kernel.
+  // It consumes the same per-sequence KV lengths as the paged FIA path, so
+  // the host-side length vector still avoids a device-to-host readback.
+  bool RunIncreDecode(const Tensor q, const Tensor k, const Tensor v,
+                      const Tensor block_table,
+                      const aclIntArray* actual_seq_lengths,
+                      double scale, Tensor out, aclrtStream stream) const {
+    auto q_bnsd = IncreQueryView(q);
+    auto out_bnsd = IncreQueryView(out);
+    auto k_bnsd = IncreCacheView(k);
+    auto v_bnsd = IncreCacheView(v);
+    aclTensor* t_q = ascend::BuildAclTensor(q_bnsd);
+    aclTensor* t_k = ascend::BuildAclTensor(k_bnsd);
+    aclTensor* t_v = ascend::BuildAclTensor(v_bnsd);
+    aclTensor* t_out = ascend::BuildAclTensor(out_bnsd);
+    aclTensor* t_block_table = ascend::BuildAclTensor(block_table);
+    const aclTensor* keys[] = {t_k};
+    const aclTensor* values[] = {t_v};
+    auto key_list = aclCreateTensorList(keys, 1);
+    auto value_list = aclCreateTensorList(values, 1);
+    auto cleanup = [&] {
+      if (key_list != nullptr) {
+        aclDestroyTensorList(key_list);
+      } else if (t_k != nullptr) {
+        aclDestroyTensor(t_k);
+      }
+      if (value_list != nullptr) {
+        aclDestroyTensorList(value_list);
+      } else if (t_v != nullptr) {
+        aclDestroyTensor(t_v);
+      }
+      if (t_q != nullptr) aclDestroyTensor(t_q);
+      if (t_out != nullptr) aclDestroyTensor(t_out);
+      if (t_block_table != nullptr) aclDestroyTensor(t_block_table);
+    };
+    if (t_q == nullptr || t_k == nullptr || t_v == nullptr ||
+        t_out == nullptr || t_block_table == nullptr || key_list == nullptr ||
+        value_list == nullptr) {
+      cleanup();
+      return false;
+    }
+    uint64_t workspace_size = 0;
+    aclOpExecutor* executor = nullptr;
+    char layout[] = "BNSD";
+    auto ret = aclnnIncreFlashAttentionV4GetWorkspaceSize(
+        t_q, key_list, value_list, nullptr, nullptr, actual_seq_lengths,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        t_block_table, nullptr, q.size(1), scale, layout, k.size(2),
+        k.size(1), 0, t_out, &workspace_size, &executor);
+    if (ret != ACL_SUCCESS) {
+      cleanup();
+      return false;
+    }
+    auto& arena = ascend::GetWorkspacePool().Ensure(
+        stream, workspace_size, "incre_flash_attention_workspace");
+    ret = aclnnIncreFlashAttentionV4(arena.buf, workspace_size, executor,
+                                     stream);
+    cleanup();
+    if (ret != ACL_SUCCESS) {
+      throw std::runtime_error(
+          "Ascend `IncreFlashAttentionV4` decode failed: " +
+          std::to_string(ret));
+    }
+    return true;
+  }
+
   // Dense TND K/V uses cumulative endpoints, while paged K/V uses per-batch
   // lengths. Query is always dense TND and therefore cumulative.
-  aclIntArray* MakeSequenceLengths(const Tensor cu_seqlens,
-                                   std::vector<int64_t>& lengths,
-                                   aclrtStream stream, bool cumulative) const {
+  aclIntArray* MakeSequenceLengths(
+      const Tensor cu_seqlens, std::vector<int64_t>& lengths,
+      aclrtStream stream, bool cumulative,
+      const std::optional<std::vector<int64_t>>& host_lengths) const {
+    if (host_lengths.has_value()) {
+      if (host_lengths->size() != lengths.size()) {
+        throw std::invalid_argument(
+            "FlashAttnVarlenFunc host length count does not match batch");
+      }
+      lengths = *host_lengths;
+      return aclCreateIntArray(lengths.data(), lengths.size());
+    }
     if (host_lengths_ready_) {
       return aclCreateIntArray(lengths.data(), lengths.size());
     }

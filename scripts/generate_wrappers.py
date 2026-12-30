@@ -2346,6 +2346,23 @@ if __name__ == "__main__":
             artifacts = list(executor.map(_generate_op_artifacts, ops.items()))
 
     op_names = [artifact["op_name"] for artifact in artifacts]
+    # Expose every public base header from the generated aggregate so model code
+    # can name operators that have no generated call instantiations in this
+    # build (e.g. torch/linked-only providers).  Existing order is preserved;
+    # extra headers are appended after the generated operators.
+    header_base_names = list(op_names)
+    seen_header_names = set(op_names)
+    for base_dir in (_BASE_DIR, _GENERATED_BASE_DIR):
+        if base_dir == _GENERATED_BASE_DIR and not args.with_torch:
+            continue
+        if not base_dir.is_dir():
+            continue
+        for file_path in sorted(base_dir.iterdir()):
+            if file_path.is_file() and file_path.suffix == ".h":
+                name = file_path.stem
+                if name not in seen_header_names:
+                    seen_header_names.add(name)
+                    header_base_names.append(name)
     expected_binding_files: set[pathlib.Path] = set()
     expected_generated_src_files: set[pathlib.Path] = set()
     expected_include_files: set[pathlib.Path] = set()
@@ -2399,7 +2416,7 @@ if __name__ == "__main__":
     expected_binding_files.add(dispatch_header_path)
 
     call_instantiation_header = _generate_operator_call_instantiation_header(
-        op_names, call_instantiation_declarations
+        header_base_names, call_instantiation_declarations
     )
     (_INCLUDE_DIR / "infini").mkdir(exist_ok=True)
     call_instantiation_header_path = (
